@@ -1,18 +1,18 @@
 ---
 name: gimp-cutout-wallpaper
-description: 用 GIMP 抠图拆层 + Wallpaper Engine 场景/骨骼动画制作人物动态壁纸的完整流水线：GIMP 脚本化抠图拆分图层（头发/眼睛/身体/背景）、foliagesway 权重摆动、SceneScript 驱动眨眼与骨骼链、scene.json 手写模板、openWallpaper 命令行应用与截图验证。当用户想把插画/动漫图做成会动的壁纸（头发摆动、眨眼、分层视差）、提到 GIMP 抠图、分层壁纸、骨骼动画、Puppet Warp、Wallpaper Engine 场景壁纸时使用。
+description: 用 GIMP/Python 抠图拆层 + Wallpaper Engine 多层刚体/骨骼动画与 3 阶段眨眼制作人物动态壁纸的完整流水线：GIMP 3.x 脚本化抠图、支点居中多层拆件（发饰/流苏/外飘发束）、透け髪（半透明刘海）无瑕疵 3 阶段眨眼、scene.json 手写模板与 Shader/Workshop 避坑、openWallpaper 命令行应用与量化验收。当用户想把插画/动漫图做成会动的壁纸（头发/发饰摆动、眨眼、分层视差）、提到 GIMP 抠图、分层壁纸、骨骼动画、Puppet Warp、Wallpaper Engine 场景壁纸时使用。
 ---
 
-# GIMP 抠图 + Wallpaper Engine 骨骼动画动态壁纸
+# GIMP 抠图 + Wallpaper Engine 动态壁纸流水线
 
-把一张人物插画变成"活的"：**GIMP 拆层 → 场景分层合成 → 骨骼式摆动 + 眨眼**。全程脚本化，无需 GUI 操作。
+把一张人物插画变成 Live2D 级"活的"动态壁纸：**高精度拆层与底图修补 → 支点居中场景合成 → 多层轻风摆动 + 3 阶段平滑眨眼 → 量化与桌面验证**。全程脚本化，无需 GUI 操作。
 
 ## 流水线总览
 
-```
-原图.jpg ──GIMP 批处理抠图──> layers/ (背景/身体/头发段/眼睛×2, PNG+alpha)
-         ──组装──> myprojects/<项目>/{project.json, scene.json, models/, materials/, scripts/}
-         ──验证──> wallpaper64.exe -control openWallpaper → 桌面截图 → 迭代
+```text
+原图.png ──Python/GIMP 拆层与补丁──> layers/ (background / character_body_clean / 独立动态件 / eyes_half & closed)
+         ──组装与校验───────────> myprojects/<项目>/{project.json, preview.gif, scene.json, models/, materials/}
+         ──离线仿真 + 桌面验证───> 200–400% Alpha 目检 & 极限姿态图 → wallpaper64.exe -control openWallpaper
 ```
 
 ## 第一步：环境探测
@@ -23,46 +23,54 @@ description: 用 GIMP 抠图拆层 + Wallpaper Engine 场景/骨骼动画制作�
 
 ```bash
 # GIMP（3.x 与 2.10 的 API 不同，见 references/gimp-scripting.md）
-ls "D:/Program/GIMP/bin/gimp-console-3.2.exe"   # 或注册表 HKLM\...\Uninstall\GIMP-* 查 InstallLocation
+# 通过注册表 HKLM\...\Uninstall\GIMP-* 查 InstallLocation -> bin/gimp-console-3.2.exe
 # Wallpaper Engine：先 reg query "HKCU\Software\Valve\Steam" //v SteamPath，再遍历 libraryfolders.vdf
 # 项目目录 = <steam>/steamapps/common/wallpaper_engine/projects/myprojects/
 # 主程序 = wallpaper_engine/wallpaper64.exe（注意在根目录不在 bin/）
-python -c "import cv2, numpy, PIL"   # 辅助抠图库
+python -c "import cv2, numpy, PIL"   # 辅助抠图、修补与验收库
 ```
 
-## 第二步：GIMP 拆层（→ [references/gimp-scripting.md](references/gimp-scripting.md)）
+## 第二步：高精度拆层、底图修补与眨眼合成
 
-关键规则：**GIMP 3 批处理必须加 `--batch-interpreter=plug-in-script-fu-eval`**，否则静默不执行。
+参考文档：
+- GIMP 3.x 批处理 API 与抠图坑点 → [references/gimp-scripting.md](references/gimp-scripting.md)
+- **Live2D 级多层拆件架构 + 透け髪 3 阶段眨眼 + 量化验收标准** → [references/advanced-cutout-and-blink.md](references/advanced-cutout-and-blink.md)
 
-1. 精确蒙版用 Python（cv2 颜色阈值 + GrabCut）预计算成灰度 PNG（本 skill 的 `scripts/make_masks.py` 模板）。
-2. 用 GIMP 完成抠图本体：加载蒙版 → 选区 → 羽化 → 剪切为图层 → 导出带 alpha 的 PNG。核心 Script-Fu 流程见 reference。
-3. **分层方案**（人物动态壁纸标准五/七层）：
-   - `background` 整图（人物区域 inpaint 修掉，露出后面）
-   - `body` 人物（不含摆动件；脸部挖掉眼睛区域）
-   - 摆动件按"关节"切段：双马尾 = 上段（贴头）+ 下段（发梢），各带羽化边缘
-   - `eyes_open` 睁眼贴片 + `eyes_closed` 闭眼贴片（把睁眼图纵向压扁 15% 即成闭眼）
-4. 每层导出后**用 Read 工具目检 PNG**，边缘有 halo/缺块就回头调阈值重跑。
+关键架构决策（全部来自 4K 实战避坑）：
 
-## 第三步：组装 scene.json（→ [references/scene-format.md](references/scene-format.md)）
+1. **优先「静态本体 + 支点居中多层拆件」，避免对整张人物做大范围 UV 变形**：
+   - 整图 `foliagesway` 含随机噪声易成水波纹/橡胶感；硬二值保护边界会撕裂下颌（$\det(I+\nabla D)\le 0$）；双端锚定细卷发（S 卷）易折角；单图 UV 无法显露流苏/花饰背后的头发。
+   - **推荐方案**：保持 `character_body` **100% 静态**，把独立动态件（双流苏、刚体花饰与完整金属环、细金枝、外飘发束、独立道具）拆到**支点居中 RGBA 画布**，做 4× 超采样 Alpha + **3–6 px 透明区 RGB 外延**防止旋转黑/白边；外飘发束根部放本体**后方**、蝴蝶结/发扣放流苏根部**前方**实现无缝遮挡。
+   - **非破坏性底图修补**：不覆盖原始 `character_body.png`，按子系统输出 `body_patch_*.png` + `mask` 并断言零重叠，在构建期合成 `character_body_clean.png`。
+2. **GIMP 3 批处理铁律**：必须加 `--batch-interpreter=plug-in-script-fu-eval`；`gimp-image-select-item` 按 RGBA 图层 alpha 选区；源层先 `gimp-layer-add-alpha`。
+3. **3 阶段眨眼与透け髪（半透明刘海）**：
+   - 拆成三语义掩码 `M_eye` / `M_hair_opaque` / `M_overlap`，禁止单一超大眼眶多边形砍断额头粉色阴影或原生发束；
+   - 头发去睫毛污染用色度保留深色发纹 + 沿发流 LF/HF 分离 + 真距离 `smoothstep` 羽化（**严禁** `np.maximum(feather, 0.88)` 硬阶跃）；
+   - 半透明刘海用单一连续 C1 曲线 + SDF 一次性重建并静态复用于 half/closed（互补混合 + 固定透射率，绝不随睫毛改头发透明度）；
+   - 校准 ~50–55% 半闭眼曲线，全 `float32` 合成单次量化，统一 `patch_alpha` 外羽化落在未改动底图像素上以消除 WE 双图层边缘闪烁。
 
-scene.json 可手写（**本 skill 全流程实测跑通**）。坐标体系：`orthogonalprojection` 定义世界像素尺寸；**origin=图层中心，x 同屏幕像素，y 需翻转（world_y = H - 屏幕y）**——可用纯色标记块对照实验校准。图层 = models/*.json(→materials/*.json→图片) 三层嵌套；**骨骼式动画不用 Puppet Warp 也能做**：
+## 第三步：组装 `scene.json` 与避坑（→ [references/scene-format.md](references/scene-format.md)）
 
-- **摆动**：摆动层挂 `effects/foliagesway/effect.json`（内置风场效果，cornerweights 底锚顶摆 = 蒙皮权重思想），每段 `constantshadervalues` 里调 Speed/Strength/Phase/Power。
-- **骨骼链**：每段一个对象，origin 设在"关节"，用 SceneScript 按相位差旋转（FK 链）。swing/foliagesway 二选一或叠加。
-- **眨眼**：eyes_open/eyes_closed 两层 alpha 用内联 SceneScript 切换（3 秒周期、约 150ms 闭眼），脚本走 `"alpha": {"script": "..."}`。
-- 真正的 Puppet Warp（GUI 画骨）工作流也写在 reference 里，供用户手动进阶。
+核心实测铁律（细节与公式见 reference）：
 
-## 第四步：应用与验证
+- **坐标与父子顺序**：`origin` 为图层中心，y 轴向上翻转（`world_y = H - py`）。`objects[]` 必须严格**父先于子**——用无贴图的空容器（`character_root`、`ornament_root`）置于子层之前，同时维持由后到前的绘制顺序。
+- **`angles` 单位是度（`°`），不是弧度**：与 `rotateObjectSpace()` 相差 57.3 倍！按摆臂长度 $d \approx L \cdot \theta_{\text{rad}}$ 标定摆幅（流苏 6–10 px、刚体花饰 1.5–3 px、外飘发 3–6 px），用 `engine.runtime` 驱动多谐波轻风脚本。
+- **若使用局部 `shake` 数据贴图**：流场图与相位图必须成对配同名 `.tex-json`（`format: "rgba8888", nomip: true, nonpoweroftwo: true, clampuvs: true`），否则被编译成 DXT5 毁掉中性 `127`；按 $\Delta x = W \cdot \text{strength}^2 \cdot \text{flow}$ 精确算 `strength`；相位从根到梢**递减**（递增会导致发梢领先发根）。
+- **眨眼时序**：半闭/全闭共用时间源，所有 smoothstep 过渡段 **≥ 20 ms**（避免 30/60 FPS 跳帧）。
+- **发布与更新保护**：开发态构建前移走/清理过期 `scene.pkg`；重写 `project.json` 时**必须保留已有 `"workshopid"`** 避免 Workshop 重复建条目；动态 `preview.gif` 用共享 255 色调色板 + `disposal=1` 增量透明编码严格压到 **`< 1 MB`**。
 
-```bash
-"<WE>/wallpaper64.exe" -control openWallpaper -file "<项目>/project.json"
-# WE 必须已在运行；未运行则先启动 launcher.exe 等待再发命令
-```
-然后用计算机截图工具截取桌面，目检动画/分层是否正确，迭代修正。改完 scene.json 重发 openWallpaper 即可热替换。
+## 第四步：量化验收与桌面验证
+
+1. **离线量化验收**（先于上屏）：200–400% 三色底（品红/深灰/奶油白）Alpha 检边、极限姿态三连图仿真、脸/眼/耳/下颌/S 卷 `0.00 px` 隔离差分、金属环直径变化 ≤ 0.5%、不透明原生发丝三帧 RGB 差 == 0。
+2. **应用并目检**：
+   ```bash
+   "<WE>/wallpaper64.exe" -control openWallpaper -file "<项目>/project.json"
+   ```
+   截取桌面做帧差和 100%/200% 目检，有瑕疵直接调参数/脚本重跑热替换。
 
 ## 开发原则
 
-1. 项目放 `<WE>/projects/myprojects/<项目名>/`，命名用 ASCII 更稳（中文实测也可用，但引号转义易错）。
-2. 未发布的工程直接读 materials/ 下的 jpg/png 源文件（.tex 是发布编译产物，不用管）。
-3. 大图先降采样（单边 ≤4096，一般 2560×1440 或 3840×2160），纹理超上限会黑屏。
-4. 动画参数（摆动幅度/速度/眨眼时刻）全部做成 scene.json 可调数值，截图对比迭代，不要猜一次就定稿。
+1. 项目放 `<WE>/projects/myprojects/<项目名>/`，资源命名用 ASCII 更稳。
+2. 单张纹理边长 ≤ 4096（常用 2560×1440 或 3840×2160），超限会黑屏。
+3. 未发布工程直接读 `materials/` 下的 PNG/JPG；构建只清理受管纹理的旧 `.tex`，不误删手工资产。
+4. 动画参数全部参数化并先做离线运动学极限校验，再上 WE 实机截图迭代。
